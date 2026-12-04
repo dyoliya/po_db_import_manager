@@ -7,7 +7,7 @@ It ingests pooling-order rows from either of two independent, mutually exclusive
 
 ---
 
-![Version](https://img.shields.io/badge/version-2.2.0-ffab4c?style=for-the-badge&logo=python&logoColor=white)
+![Version](https://img.shields.io/badge/version-2.3.0-ffab4c?style=for-the-badge&logo=python&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.11%2B-273946?style=for-the-badge&logo=python&logoColor=ffab4c)
 ![Status](https://img.shields.io/badge/status-active-273946?style=for-the-badge&logo=github&logoColor=ffab4c)
 
@@ -114,13 +114,18 @@ Selected via the **Local Files** radio button on the **Import** tab instead of *
    | `dec_deceased_y_n_u` | `deceased_ynu` |
 
    A skip-trace export's `phone6`/`email6` (and `skip_traced`/`st_id`/`skip_traced_date`/`skip_traced_source`) columns have no equivalent slot in `pooling_order` and are still dropped/ignored, same as any other unrecognized column.
-2. **Check references** (per selected file, before any database change):
+
+   **Mixed header styles across files.** Each file's headers are renamed to their final `pooling_order` column names on their own, *before* the files are combined. So files that spell the same column differently — e.g. `ADD: Address1` / `PH: Phone1` in one file and `md_address` / `phone1` in another — are merged into the same column (`add_address1`, `ph_phone1`) rather than becoming duplicate columns.
+2. **Check references** (before any database change). Every selected file is checked first and all problems are reported together. **Any** problem in **any** file blocks the build — no file is skipped and built without the others — so fix the listed files, then check again:
+   - Rejects a file that can't be read, or that is missing a required column.
+   - Rejects a file with duplicate columns: the same header written twice (e.g. `PH: Phone1` twice), or two different headers that map to the same column (e.g. both `ADD: Address1` and `md_address`, which both become `add_address1`).
    - Rejects a file with no data rows.
-   - Rejects a file with any blank/NULL value in `lessor_owner`, `target_county`, or `target_state` — the **entire file** is skipped (not just the offending rows), with a popup naming the file, the affected column(s), and the row number(s).
-   - If a file's name already matches an existing `source_url` in the database, prompts Yes/No to continue checking it anyway; if continued, the file is auto-skipped unless it still has at least one row that wouldn't be a duplicate.
-   - Files that pass become the build's file list; **Build DB** stays disabled until at least one file passes.
+   - Rejects a file with any blank/NULL value in `lessor_owner`, `target_county`, or `target_state`, listing the affected column(s) and row number(s).
+   - If any file has a problem, the Activity Log gets one `[LOCAL] Problem: <file>: ...` line per file, a single **Fix input files** popup lists them all, and **Build DB** stays disabled.
+   - Only once every file passes: if a file's name already matches an existing `source_url` in the database, prompts Yes/No to continue checking it anyway; if continued, the file is auto-skipped unless it still has at least one row that wouldn't be a duplicate.
+   - The remaining files become the build's file list; **Build DB** stays disabled until at least one file remains.
 3. **Build DB**, for the validated file list:
-   - Reads and concatenates all files, applying the same `clean_and_prepare_df()` column/phone/date cleaning used for the Google Sheet path.
+   - Reads and concatenates all files (headers already standardized per file, so matching columns line up), applying the same `clean_and_prepare_df()` column/phone/date cleaning used for the Google Sheet path.
    - Backfills `decd_source = "IDI"` wherever `dec_deceased_y_n_u` is present and `decd_source` is otherwise null (local files have no `decd_source` column of their own).
    - Drops duplicate rows — a row matching an existing `pooling_order` row, or an earlier row already queued in this same batch, on the full required-column set (including `target_county`/`target_state`) — and records why each dropped row was skipped, plus a per-file read/kept/skipped summary.
    - Allocates fresh `po_id`/`serial_number` values via the same `allocate()` used by the Google path (still monotonic, never reused).
@@ -339,7 +344,7 @@ Pick exactly one import source per build with the radio button at the top of the
 **B2. Local Files source**
 1. Launch the app, and complete steps 2–3 above (Pipedrive token, BUDB file) — both are still required; there is no Google service account needed for this source.
 2. Select **Local Files**, then click **Browse files...** to pick one or more `.csv`/`.xlsx`/`.xls` files directly, or **Browse folder...** to recurse a folder for qualifying files.
-3. Click **Check references**. Each selected file is validated independently: a file missing a required column, or with a blank `Lessor/Owner`/`Target County`/`Target State` anywhere in it, is rejected with a popup explaining why and excluded from the build; a file whose name already matches a `source_url` already in the database prompts Yes/No before checking it further. **Build DB** stays disabled until at least one file passes.
+3. Click **Check references**. Every selected file is checked — for a missing required column, duplicate columns, no data rows, or a blank `Lessor/Owner`/`Target County`/`Target State` anywhere in it — and all problems are listed together in one **Fix input files** popup (and in the Activity Log). If **any** file has a problem, **Build DB** stays disabled: fix the listed files and click **Check references** again. Once every file passes, a file whose name already matches a `source_url` already in the database prompts Yes/No before checking it further.
 4. Click **Build DB**. Rows from every accepted file are combined into a single build: cleaned/standardized, checked for duplicates against the database and each other, assigned fresh `po_id`/`serial_number` values, and inserted (existing rows are never updated or deleted by this path, and there is no Google writeback).
 5. Watch the **Activity Log** for progress, including the duplicate-row summary per file and the full-database derived-column refresh (`deal_id`/`budb_id`/`contact_group_id`/`combined_counties`) that runs afterward.
 6. On completion, review `audit/po_local_audit_<build_id>.xlsx` if the log mentions null conversions, skipped rows, or multi-group BUDB matches, then click **Update Action Log** same as the Google Sheets path.
@@ -408,9 +413,13 @@ python po_writeback.py --apply
 - **"Browse a file or folder before checking references."**: With **Local Files** selected, click **Browse files...** or **Browse folder...** before clicking **Check references**.
 - **"No .csv/.xlsx files found in the selected input."**: The selected file(s)/folder contain no `.csv`/`.xlsx`/`.xls` files (temporary `~$...` lock files are ignored automatically).
 - **"missing required column(s): ..."**: A local file is missing one of the required columns — see **Local file import flow** above for the accepted header spellings per field (matching is case-insensitive).
-- **"Blank required values" popup / `[LOCAL] Skipped: <file> (blank ...)`**: The named file has a blank `Lessor/Owner`, `Target County`, or `Target State` value in the listed row(s). The whole file is skipped — fix the blanks and re-select it.
+- **"Fix input files" popup / `[LOCAL] Problem: <file>: ...` / "N of M file(s) have problems"**: One or more selected files failed a check; the popup and Activity Log list every one of them. Nothing is built until all of them are fixed — correct each listed file, then click **Check references** again. The individual problems are:
+  - **"column header(s) appear more than once: ..."**: The file's header row has the same header twice (e.g. `PH: Phone1` twice). Delete or rename the extra column.
+  - **"more than one column maps to the same pooling_order column (... -> ...)"**: The file has two different headers for the same column (e.g. both `ADD: Address1` and `md_address`, which both become `add_address1`). Keep only one of them.
+  - **"blank/NULL ... in N row(s): ..."**: The file has a blank `Lessor/Owner`, `Target County`, or `Target State` value in the listed row(s). Fill in the blanks.
+  - **"no data rows."**: The file has a header row but no data. Remove it from the selection or add its data.
 - **"'<file>' already appears in the database (matched by filename)." (Yes/No prompt)**: A file with that exact name was already imported before. Choosing **No** skips it; choosing **Yes** re-checks its rows and auto-skips it anyway if every row turns out to already exist.
-- **"No files remain after duplicate checks: ..."**: Every selected file was skipped (blank required values, already-imported with no new rows, or no data rows) — review the Activity Log entries just above this error for the reason per file.
+- **"No files remain after duplicate checks: ..."**: Every selected file was skipped because it was already imported (you chose **No**, or every row already exists in the database) — review the Activity Log entries just above this error for the reason per file.
 - **"No importable rows: every row was a duplicate of an existing pooling_order row or another selected file."**: All rows across the accepted files turned out to be duplicates once checked again at build time (e.g. the database changed between Check references and Build DB) — re-run Check references.
 - **"Expected one initialized PO baseline." / "Found N .db files in database/."**: Only one active PO database is allowed directly inside `database/` — resolve the extra files (or run `initialize_po_baseline.py` if none exists yet).
 - **"The previous build is not finished."**: A prior build is stuck at `building`, `ready_for_log`, or `recovery_required`. Finish it (click **Update Action Log**) or resolve its recovery state before clicking **Build DB** again.

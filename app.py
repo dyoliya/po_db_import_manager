@@ -700,7 +700,7 @@ class POImporterApp(ctk.CTk):
         self.ACCENT_HOVER = "#ffab4c"
         self.TEXT_DARK = "#273946"
 
-        self.title("PO DB Builder [v2.2.0]")
+        self.title("PO DB Builder [v2.3.0]")
         default_width, default_height = 760, 610
         width = min(default_width, self.winfo_screenwidth() - 40)
         height = min(default_height, self.winfo_screenheight() - 80)
@@ -1847,6 +1847,70 @@ class POImporterApp(ctk.CTk):
             if len(db_files) != 1:
                 raise RuntimeError("Expected one initialized PO baseline in database/.")
 
+            # Pass 1: validate every file before acting on any of them, so all
+            # problems are reported together. Any problem blocks the build;
+            # no file is skipped, so fix the files and check again.
+            prepared = []
+            problems = []
+
+            for path in files:
+                try:
+                    cleaned, tracking = preview_file_rows(path)
+                except Exception as exc:
+                    message = str(exc)
+                    if not message.startswith(path.name):
+                        message = f"{path.name}: {message}"
+                    problems.append(message)
+                    continue
+
+                if cleaned.empty:
+                    problems.append(f"{path.name}: no data rows.")
+                    continue
+
+                blank_hits = find_blank_required_values(cleaned, tracking)
+                if not blank_hits.empty:
+                    bad_columns = sorted(blank_hits["column"].unique())
+                    bad_rows = sorted(blank_hits["row_in_file"].unique().tolist())
+                    preview_rows = ", ".join(str(r) for r in bad_rows[:10])
+                    if len(bad_rows) > 10:
+                        preview_rows += f", +{len(bad_rows) - 10} more"
+                    problems.append(
+                        f"{path.name}: blank/NULL {', '.join(bad_columns)} in "
+                        f"{len(bad_rows)} row(s): {preview_rows}."
+                    )
+                    continue
+
+                prepared.append((path, cleaned, tracking))
+
+            if problems:
+                for problem in problems:
+                    self._log(f"[LOCAL] Problem: {problem}")
+
+                # The log has every problem in full; keep the dialog readable.
+                shown = [
+                    p if len(p) <= 300 else p[:300] + "... (full text in the log)"
+                    for p in problems[:10]
+                ]
+                if len(problems) > 10:
+                    shown.append(
+                        f"+{len(problems) - 10} more file(s), listed in the log."
+                    )
+                dialog_text = (
+                    f"{len(problems)} of {len(files)} file(s) need fixing. "
+                    "Nothing will be built until every file passes.\n\n"
+                    + "\n\n".join(shown)
+                    + "\n\nFix the files, then click Check references again."
+                )
+                self._call_ui(lambda text=dialog_text:
+                    messagebox.showerror("Fix input files", text)
+                )
+
+                raise RuntimeError(
+                    f"{len(problems)} of {len(files)} file(s) have problems "
+                    "(listed above). Fix them, then click Check references again."
+                )
+
+            # Pass 2: every file is valid; now handle already-imported files.
             accepted_files = []
             removed_files = []
 
@@ -1860,35 +1924,7 @@ class POImporterApp(ctk.CTk):
                     )
                 }
 
-                for path in files:
-                    cleaned, tracking = preview_file_rows(path)
-                    if cleaned.empty:
-                        raise ValueError(f"{path.name}: no data rows.")
-
-                    blank_hits = find_blank_required_values(cleaned, tracking)
-                    if not blank_hits.empty:
-                        bad_columns = sorted(blank_hits["column"].unique())
-                        bad_rows = sorted(blank_hits["row_in_file"].unique().tolist())
-                        preview_rows = ", ".join(str(r) for r in bad_rows[:10])
-                        if len(bad_rows) > 10:
-                            preview_rows += f", +{len(bad_rows) - 10} more"
-
-                        self._log(
-                            f"[LOCAL] Skipped: {path.name} (blank "
-                            f"{', '.join(bad_columns)} in {len(bad_rows)} "
-                            f"row(s): {preview_rows})."
-                        )
-                        self._call_ui(lambda p=path.name, cols=bad_columns, rows=preview_rows:
-                            messagebox.showwarning(
-                                "Blank required values",
-                                f"'{p}' has blank/NULL {', '.join(cols)} in "
-                                f"row(s): {rows}.\n\n"
-                                "This file was skipped. Fix it and re-select it.",
-                            )
-                        )
-                        removed_files.append(path.name)
-                        continue
-
+                for path, cleaned, tracking in prepared:
                     if path.name in existing_filenames:
                         proceed = self._ask_yes_no_threadsafe(
                             "File already imported",

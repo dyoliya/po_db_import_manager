@@ -5,6 +5,7 @@ treated as new (no po_id matching), nothing is deleted, and there is no
 writeback. See po_sqlite.py for the Google-Sheet-only allocate()/synchronize().
 """
 
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -12,7 +13,7 @@ import pandas as pd
 from po_deal_id_matcher import populate_po_deal_ids_in_df
 from pooling_order_budb import populate_budb_ids_in_df
 from po_sqlite import combined_counties
-from po_transform import clean_and_prepare_df
+from po_transform import clean_and_prepare_df, sanitize_colname
 
 FIELD_HEADER_CANDIDATES = {
     "lessor_owner": {"lessor", "owner"},
@@ -160,6 +161,52 @@ def read_local_file(path) -> pd.DataFrame:
     raise ValueError(f"Unsupported file type: {path.name}. Use .csv or .xlsx.")
 
 
+def read_header_row(path) -> list[str]:
+    """The file's header row exactly as written.
+
+    pandas silently renames a repeated header while reading ("PH: Phone1",
+    "PH: Phone1" -> "PH: Phone1", "PH: Phone1.1"), so the DataFrame from
+    read_local_file cannot show that a header appears twice. Blank header
+    cells come back as "".
+    """
+    path = Path(path)
+    ext = path.suffix.lower()
+
+    if ext == ".csv":
+        row = pd.read_csv(
+            path, header=None, nrows=1, dtype=str, keep_default_na=False,
+        )
+    elif ext in {".xlsx", ".xls"}:
+        with pd.ExcelFile(path) as xls:
+            row = pd.read_excel(
+                xls,
+                sheet_name=xls.sheet_names[0],
+                header=None,
+                nrows=1,
+                dtype=str,
+                keep_default_na=False,
+                na_filter=False,
+            )
+    else:
+        raise ValueError(f"Unsupported file type: {path.name}. Use .csv or .xlsx.")
+
+    if row.empty:
+        return []
+    return ["" if pd.isna(v) else str(v) for v in row.iloc[0].tolist()]
+
+
+def _check_repeated_headers(header_row, file_name: str):
+    """Reject a file whose header row has the same (non-blank) header twice."""
+    counts = Counter(h for h in header_row if h.strip())
+    repeated = sorted(h for h, n in counts.items() if n > 1)
+    if repeated:
+        details = ", ".join(f"{h!r} ({counts[h]}x)" for h in repeated)
+        raise ValueError(
+            f"{file_name}: column header(s) appear more than once: "
+            f"{details}. Keep only one of each."
+        )
+
+
 def _rename_known_headers(df: pd.DataFrame):
     rename_map = {}
     matched_fields = set()
@@ -177,6 +224,40 @@ def _rename_known_headers(df: pd.DataFrame):
     return df.rename(columns=rename_map), matched_fields
 
 
+def _standardize_headers(df: pd.DataFrame, raw_columns, file_name: str) -> pd.DataFrame:
+    """Give every column its final pooling_order name now, one file at a time.
+
+    Files are combined with pd.concat, which lines columns up by exact header
+    text. Variants of the same column ("ADD: Address1" in one file,
+    "md_address" -> "add_address1" in another) only become identical after
+    sanitize_colname, so it must run here, before the concat; otherwise each
+    variant becomes its own column and the merged headers collide.
+
+    `raw_columns` are the file's headers as read, in the same order as
+    df.columns, so a clash can be reported in the file's own terms.
+    """
+    final_names = [sanitize_colname(c) for c in df.columns]
+
+    sources = {}
+    for raw, final in zip(raw_columns, final_names):
+        sources.setdefault(final, []).append(str(raw))
+
+    clashes = {name: raws for name, raws in sources.items() if len(raws) > 1}
+    if clashes:
+        details = "; ".join(
+            f"{', '.join(repr(r) for r in raws)} -> {name}"
+            for name, raws in sorted(clashes.items())
+        )
+        raise ValueError(
+            f"{file_name}: more than one column maps to the same "
+            f"pooling_order column ({details}). Keep only one of each."
+        )
+
+    df = df.copy()
+    df.columns = final_names
+    return df
+
+
 def prepare_local_file(path):
     """Read one local file, map its headers, and validate required columns.
 
@@ -186,6 +267,13 @@ def prepare_local_file(path):
     """
     path = Path(path)
     df = read_local_file(path)
+
+    # Per-file duplicate checks come first, before any file is combined with
+    # another: (1) the same header written twice, here; (2) different headers
+    # that map to the same pooling_order column, in _standardize_headers.
+    _check_repeated_headers(read_header_row(path), path.name)
+
+    raw_columns = list(df.columns)
     df, matched_fields = _rename_known_headers(df)
 
     missing = [field for field in REQUIRED_COLUMNS if field not in matched_fields]
@@ -193,6 +281,8 @@ def prepare_local_file(path):
         raise ValueError(
             f"{path.name}: missing required column(s): {', '.join(missing)}"
         )
+
+    df = _standardize_headers(df, raw_columns, path.name)
 
     df = df.reset_index(drop=True)
     tracking = pd.DataFrame(
